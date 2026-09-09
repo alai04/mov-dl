@@ -1,0 +1,551 @@
+"""下载器：支持 m3u8 流与直链文件下载，具备断点续传能力。
+
+- m3u8：解析主/媒体播放列表，选择最优清晰度，按 ``threads`` 并发下载分片，
+  AES-128-CBC 解密（如需要），合并为 TS 后用 ffmpeg 转封装为 mp4；
+  对于 fMP4 / 带 EXT-X-MAP 或 BYTERANGE 的复杂流，直接交给 ffmpeg 下载。
+- 直链：使用 HTTP Range 按 ``threads`` 分段并发下载后合并（不支持 Range 时回退单连接）。
+
+所有中间产物写入由调用方传入的持久化 ``work_dir``，分片/分段采用「写 .part 再原子重命名」
+的方式落盘；再次调用时会跳过已完整下载的部分，从而实现断点续传。
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import aiofiles
+import httpx
+
+from mov_dl.m3u8 import (
+    MediaPlaylist,
+    best_stream,
+    is_master,
+    parse_master,
+    parse_media,
+    resolution_label,
+    segment_kind,
+)
+
+
+@dataclass
+class Progress:
+    """下载进度快照。
+
+    - 字节维度：``done_bytes`` / ``total_bytes``（``total_bytes`` 为 None 表示未知）；
+    - 计数维度：``done_count`` / ``total_count``（``total_count`` 为 0 表示不适用）。
+    展示时优先使用字节维度，其次计数维度。
+    """
+
+    done_bytes: int = 0
+    total_bytes: int | None = None
+    done_count: int = 0
+    total_count: int = 0
+
+
+ProgressFn = Callable[[Progress], None]
+
+CHUNK_SIZE = 256 * 1024
+RETRIES = 3
+
+_VIDEO_EXTS = (
+    ".mp4", ".mkv", ".flv", ".avi", ".mov", ".webm", ".ts", ".m4v",
+    ".mpg", ".mpeg", ".wmv", ".m2ts", ".m4s",
+)
+
+
+class DownloadError(Exception):
+    """下载过程中的错误。"""
+
+
+class _RangeUnsupported(Exception):
+    """服务器不支持 Range 分段下载。"""
+
+
+@dataclass
+class M3U8Task:
+    url: str
+    media: MediaPlaylist
+    resolution: str = ""
+
+
+def probe_resolution(path: Path) -> str:
+    """用 ffprobe 探测本地视频文件的实际分辨率标签（如 1080P），失败返回空串。"""
+    if shutil.which("ffprobe") is None or not path.is_file():
+        return ""
+    try:
+        r = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "csv=p=0",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+    m = re.match(r"(\d+),(\d+)", r.stdout.strip())
+    if not m:
+        return ""
+    return resolution_label(f"{m.group(1)}x{m.group(2)}")
+
+
+def _headers(referer: str | None) -> dict[str, str]:
+    h: dict[str, str] = {}
+    if referer:
+        h["Referer"] = referer
+    return h
+
+
+async def _get_text(
+    client: httpx.AsyncClient, url: str, referer: str | None, timeout: float = 30.0
+) -> str:
+    resp = await client.get(url, headers=_headers(referer), timeout=timeout)
+    resp.raise_for_status()
+    return resp.text
+
+
+async def _get_bytes(
+    client: httpx.AsyncClient, url: str, referer: str | None, timeout: float = 30.0
+) -> bytes:
+    resp = await client.get(url, headers=_headers(referer), timeout=timeout)
+    resp.raise_for_status()
+    return resp.content
+
+
+def kind_from_url(url: str) -> str | None:
+    path = url.split("?")[0].split("#")[0].lower()
+    if path.endswith(".m3u8"):
+        return "m3u8"
+    if path.endswith(_VIDEO_EXTS):
+        return "direct"
+    return None
+
+
+async def sniff_kind(
+    client: httpx.AsyncClient, url: str, referer: str | None = None
+) -> str:
+    """读取首个数据块判断链接类型：m3u8 / html / direct。"""
+    async with client.stream(
+        "GET", url, headers=_headers(referer), timeout=30.0
+    ) as resp:
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        first = b""
+        async for chunk in resp.aiter_bytes():
+            first = chunk
+            break
+    stripped = first.lstrip()
+    if stripped.startswith(b"#EXTM3U"):
+        return "m3u8"
+    low = first[:1024].lower()
+    if b"<html" in low or b"<!doctype" in low:
+        return "html"
+    return "direct"
+
+
+async def _detect_kind(
+    client: httpx.AsyncClient, url: str, referer: str | None = None
+) -> str:
+    kind = kind_from_url(url)
+    if kind is None:
+        kind = await sniff_kind(client, url, referer)
+    if kind == "html":
+        raise DownloadError("该链接是网页而非视频流，无法下载")
+    return kind
+
+
+async def prepare_m3u8(
+    client: httpx.AsyncClient, url: str, referer: str | None = None
+) -> M3U8Task:
+    """下载并解析 m3u8，返回解析好的媒体播放列表及声明的分辨率。"""
+    text = await _get_text(client, url, referer)
+    resolution = ""
+    depth = 0
+    while is_master(text) and depth < 5:
+        streams = parse_master(text, url)
+        chosen = best_stream(streams)
+        if chosen is None:
+            break
+        if not resolution and chosen.resolution:
+            resolution = resolution_label(chosen.resolution)
+        url = chosen.url
+        text = await _get_text(client, url, referer)
+        depth += 1
+    media = parse_media(text, url)
+    if not media.segments:
+        raise DownloadError("m3u8 播放列表中没有可用分片")
+    return M3U8Task(url=url, media=media, resolution=resolution)
+
+
+async def inspect(
+    client: httpx.AsyncClient, url: str, referer: str | None = None
+) -> tuple[str, str]:
+    """探测下载链接类型并返回 ``(kind, resolution)``，kind ∈ {"m3u8", "direct"}。"""
+    kind = await _detect_kind(client, url, referer)
+    resolution = ""
+    if kind == "m3u8":
+        task = await prepare_m3u8(client, url, referer)
+        resolution = task.resolution
+    return kind, resolution
+
+
+def _aes128_cbc_decrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
+    from Crypto.Cipher import AES  # 延迟导入，降低非加密场景的启动开销
+
+    cipher = AES.new(key, AES.MODE_CBC, iv)
+    out = cipher.decrypt(data)
+    # HLS AES-128 使用 PKCS7 填充，安全地移除
+    if out:
+        pad = out[-1]
+        if 1 <= pad <= 16 and out[-pad:] == bytes([pad]) * pad:
+            out = out[:-pad]
+    return out
+
+
+def _segment_iv(key_iv: bytes | None, media_sequence: int, index: int) -> bytes:
+    if key_iv is not None and len(key_iv) == 16:
+        return key_iv
+    return (media_sequence + index).to_bytes(16, "big")
+
+
+async def download(
+    client: httpx.AsyncClient,
+    url: str,
+    work_dir: Path,
+    threads: int,
+    *,
+    referer: str | None = None,
+    progress: ProgressFn | None = None,
+    kind: str = "auto",
+) -> str:
+    """下载视频到 ``work_dir``，完成后返回声明的分辨率标签（可能为空）。
+
+    最终文件位于 ``work_dir/output``（mp4 或直链原样）；无 ffmpeg 的 m3u8 降级产物为
+    ``work_dir/output.ts``。``work_dir`` 中的分片/分段可复用，实现断点续传。
+    """
+    if kind == "auto":
+        kind = await _detect_kind(client, url, referer)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if kind == "m3u8":
+        task = await prepare_m3u8(client, url, referer)
+        await _download_media(client, task, work_dir, threads, referer, progress)
+        return task.resolution
+    await _download_direct(client, url, work_dir, threads, referer, progress)
+    return ""
+
+
+async def _download_media(
+    client: httpx.AsyncClient,
+    task: M3U8Task,
+    work_dir: Path,
+    threads: int,
+    referer: str | None,
+    progress: ProgressFn | None,
+) -> None:
+    media = task.media
+    first_seg = media.segments[0] if media.segments else ""
+
+    # 复杂流（fMP4 / EXT-X-MAP / BYTERANGE）直接交给 ffmpeg
+    if media.has_map or media.has_byte_range or segment_kind(first_seg) != "ts":
+        await _ffmpeg_download(task.url, work_dir / "output", referer)
+        if progress:
+            progress(Progress(done_count=1, total_count=1))
+        return
+
+    key_data: bytes | None = None
+    if media.key and media.key.method.upper() != "NONE" and media.key.uri:
+        key_data = await _get_bytes(client, media.key.uri, referer)
+        if len(key_data) != 16:
+            raise DownloadError("AES 密钥长度异常")
+
+    segs_dir = work_dir / "segs"
+    segs_dir.mkdir(parents=True, exist_ok=True)
+    total = len(media.segments)
+
+    # 统计已完成的分片（断点续传）
+    seg_paths = [segs_dir / f"seg_{index:05d}.ts" for index in range(total)]
+    done_bytes = sum(p.stat().st_size for p in seg_paths if p.is_file())
+    done_count = sum(1 for p in seg_paths if p.is_file())
+
+    sem = asyncio.Semaphore(max(1, threads))
+    lock = asyncio.Lock()
+
+    async def fetch(index: int, seg_url: str) -> None:
+        nonlocal done_bytes, done_count
+        final = seg_paths[index]
+        if final.is_file():
+            return
+        tmp = segs_dir / f"seg_{index:05d}.ts.part"
+        last_err: Exception | None = None
+        for attempt in range(RETRIES):
+            try:
+                async with sem:
+                    resp = await client.get(
+                        seg_url, headers=_headers(referer), timeout=30.0
+                    )
+                    resp.raise_for_status()
+                    data = resp.content
+                if key_data is not None:
+                    iv = _segment_iv(
+                        media.key.iv if media.key else None,
+                        media.media_sequence,
+                        index,
+                    )
+                    data = _aes128_cbc_decrypt(data, key_data, iv)
+                async with aiofiles.open(tmp, "wb") as f:
+                    await f.write(data)
+                os.replace(tmp, final)
+                async with lock:
+                    done_bytes += len(data)
+                    done_count += 1
+                if progress:
+                    progress(
+                        Progress(
+                            done_bytes=done_bytes,
+                            done_count=done_count,
+                            total_count=total,
+                        )
+                    )
+                return
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                tmp.unlink(missing_ok=True)
+                await asyncio.sleep(0.5 * (attempt + 1))
+        raise DownloadError(f"分片 {index + 1} 下载失败: {last_err}")
+
+    if progress:
+        progress(Progress(done_bytes=done_bytes, done_count=done_count, total_count=total))
+
+    await asyncio.gather(*(fetch(i, u) for i, u in enumerate(media.segments)))
+
+    # 合并所有分片
+    ts_path = work_dir / "output.ts"
+    with ts_path.open("wb") as out:
+        for p in seg_paths:
+            with p.open("rb") as f:
+                shutil.copyfileobj(f, out)
+
+    ok = await _remux_ts_to_mp4(ts_path, work_dir / "output")
+    if ok:
+        ts_path.unlink(missing_ok=True)
+    # 无 ffmpeg 时保留 output.ts；无论成败都清理分片
+    shutil.rmtree(segs_dir, ignore_errors=True)
+
+
+async def _remux_ts_to_mp4(ts_path: Path, out_path: Path) -> bool:
+    """用 ffmpeg 将 TS 转封装为 mp4，成功返回 True；无 ffmpeg 返回 False。"""
+    if shutil.which("ffmpeg") is None:
+        return False
+    base = ["ffmpeg", "-y", "-nostdin", "-loglevel", "error", "-i", str(ts_path)]
+    cmd1 = base + ["-c", "copy", "-bsf:a", "aac_adtstoasc", "-f", "mp4", str(out_path)]
+    if await _run_ffmpeg(cmd1) == 0:
+        return True
+    # 去掉 bitstream filter 再试一次（兼容无 AAC 或非常规音频的流）
+    cmd2 = base + ["-c", "copy", "-f", "mp4", str(out_path)]
+    if await _run_ffmpeg(cmd2) == 0:
+        return True
+    raise DownloadError("ffmpeg 转封装为 mp4 失败")
+
+
+async def _ffmpeg_download(url: str, out_path: Path, referer: str | None) -> None:
+    if shutil.which("ffmpeg") is None:
+        raise DownloadError("该流需要 ffmpeg 下载，但系统中未找到 ffmpeg")
+    cmd = ["ffmpeg", "-y", "-nostdin", "-loglevel", "error"]
+    if referer:
+        cmd += ["-headers", f"Referer: {referer}\r\n"]
+    cmd += ["-i", url, "-c", "copy", "-f", "mp4", str(out_path)]
+    if await _run_ffmpeg(cmd) != 0:
+        raise DownloadError("ffmpeg 下载失败")
+
+
+async def _run_ffmpeg(cmd: list[str]) -> int:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        detail = (stderr or b"").decode("utf-8", "ignore").strip()
+        if detail:
+            print(f"    [ffmpeg] {detail[-300:]}")
+    return proc.returncode
+
+
+async def _download_direct(
+    client: httpx.AsyncClient,
+    url: str,
+    work_dir: Path,
+    threads: int,
+    referer: str | None,
+    progress: ProgressFn | None,
+) -> None:
+    total = await _probe_length(client, url, referer)
+    out_file = work_dir / "output"
+    if total > 0 and threads > 1:
+        try:
+            await _download_ranged(client, url, work_dir, total, threads, referer, progress)
+            return
+        except _RangeUnsupported:
+            # 清理分块后回退为单连接下载
+            shutil.rmtree(work_dir / "chunks", ignore_errors=True)
+            if out_file.exists():
+                out_file.unlink()
+    await _download_stream(client, url, out_file, referer, progress)
+
+
+async def _probe_length(
+    client: httpx.AsyncClient, url: str, referer: str | None
+) -> int:
+    headers = {**_headers(referer), "Range": "bytes=0-0"}
+    async with client.stream("GET", url, headers=headers, timeout=30.0) as resp:
+        if resp.status_code == 206:
+            cr = resp.headers.get("content-range", "")
+            if "/" in cr:
+                try:
+                    return int(cr.rsplit("/", 1)[1])
+                except ValueError:
+                    return 0
+    return 0
+
+
+async def _download_stream(
+    client: httpx.AsyncClient,
+    url: str,
+    out_file: Path,
+    referer: str | None,
+    progress: ProgressFn | None,
+) -> None:
+    offset = out_file.stat().st_size if out_file.is_file() else 0
+    headers = _headers(referer)
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+
+    async with client.stream("GET", url, headers=headers, timeout=60.0) as resp:
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+
+        restart = False
+        total: int | None = None
+        if offset and resp.status_code == 200:
+            # 服务器忽略 Range，需要重头下载
+            restart = True
+            offset = 0
+            total = int(resp.headers.get("content-length") or 0) or None
+        elif resp.status_code == 206:
+            cr = resp.headers.get("content-range", "")
+            if "/" in cr:
+                try:
+                    total = int(cr.rsplit("/", 1)[1])
+                except ValueError:
+                    total = None
+        elif resp.status_code == 200:
+            total = int(resp.headers.get("content-length") or 0) or None
+
+        done = offset
+        if progress:
+            progress(Progress(done_bytes=done, total_bytes=total))
+        mode = "wb" if restart or offset == 0 else "ab"
+        async with aiofiles.open(out_file, mode) as f:
+            async for chunk in resp.aiter_bytes(CHUNK_SIZE):
+                await f.write(chunk)
+                done += len(chunk)
+                if progress:
+                    progress(Progress(done_bytes=done, total_bytes=total))
+
+
+async def _download_ranged(
+    client: httpx.AsyncClient,
+    url: str,
+    work_dir: Path,
+    total: int,
+    threads: int,
+    referer: str | None,
+    progress: ProgressFn | None,
+) -> None:
+    n = max(1, min(threads, total))
+    chunk = total // n
+    ranges: list[tuple[int, int]] = []
+    start = 0
+    for i in range(n):
+        end = total - 1 if i == n - 1 else start + chunk - 1
+        ranges.append((start, end))
+        start = end + 1
+
+    chunks_dir = work_dir / "chunks"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+
+    # 统计已完成的分段（断点续传）
+    done_bytes = 0
+    for i, (s, e) in enumerate(ranges):
+        p = chunks_dir / f"chunk_{i:04d}"
+        if p.is_file() and p.stat().st_size == e - s + 1:
+            done_bytes += e - s + 1
+
+    lock = asyncio.Lock()
+
+    async def worker(i: int, s: int, e: int) -> None:
+        nonlocal done_bytes
+        part = chunks_dir / f"chunk_{i:04d}"
+        expected = e - s + 1
+        if part.is_file() and part.stat().st_size == expected:
+            return
+        tmp = chunks_dir / f"chunk_{i:04d}.part"
+        headers = {**_headers(referer), "Range": f"bytes={s}-{e}"}
+        for attempt in range(RETRIES):
+            try:
+                async with client.stream(
+                    "GET", url, headers=headers, timeout=60.0
+                ) as resp:
+                    if resp.status_code == 200:
+                        raise _RangeUnsupported()
+                    if resp.status_code != 206:
+                        resp.raise_for_status()
+                    written = 0
+                    async with aiofiles.open(tmp, "wb") as f:
+                        async for c in resp.aiter_bytes(CHUNK_SIZE):
+                            await f.write(c)
+                            written += len(c)
+                            async with lock:
+                                done_bytes += len(c)
+                            if progress:
+                                progress(
+                                    Progress(done_bytes=done_bytes, total_bytes=total)
+                                )
+                    if written != expected:
+                        raise DownloadError(f"分段 {i} 大小不符: {written} != {expected}")
+                    os.replace(tmp, part)
+                return
+            except _RangeUnsupported:
+                raise
+            except Exception as e:  # noqa: BLE001
+                tmp.unlink(missing_ok=True)
+                if attempt == RETRIES - 1:
+                    raise DownloadError(f"分段 {i} 下载失败: {e}")
+                await asyncio.sleep(0.5 * (attempt + 1))
+
+    if progress:
+        progress(Progress(done_bytes=done_bytes, total_bytes=total))
+
+    try:
+        await asyncio.gather(*(worker(i, s, e) for i, (s, e) in enumerate(ranges)))
+    except _RangeUnsupported:
+        shutil.rmtree(chunks_dir, ignore_errors=True)
+        raise
+
+    # 合并所有分段
+    out_file = work_dir / "output"
+    with out_file.open("wb") as out:
+        for i in range(n):
+            p = chunks_dir / f"chunk_{i:04d}"
+            with p.open("rb") as f:
+                shutil.copyfileobj(f, out)
+    shutil.rmtree(chunks_dir, ignore_errors=True)
