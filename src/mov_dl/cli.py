@@ -40,6 +40,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="并行下载线程数（默认 4）",
     )
     p.add_argument(
+        "-s", "--site", action="append", default=None, metavar="SITE",
+        help="只搜索/下载指定站点（站点 key 或名称，可多次指定或逗号分隔，如 -s bfzy -s dyttzy）",
+    )
+    p.add_argument(
         "-l", "--limit", type=int, default=20,
         help="每个站点最多显示的结果数（默认 20）",
     )
@@ -76,6 +80,37 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(130)
 
 
+def select_sites(
+    sites: list[ApiSite], specifiers: list[str] | None
+) -> tuple[list[ApiSite], list[str]]:
+    """按站点 key 或名称筛选站点；``specifiers`` 为空时返回全部。
+
+    匹配支持：站点 key（精确）、站点名称（精确或包含）。
+    返回 ``(匹配的站点, 未匹配到的输入项)``。
+    """
+    if not specifiers:
+        return list(sites), []
+
+    specs: list[str] = []
+    for s in specifiers:
+        for part in s.split(","):
+            part = part.strip()
+            if part:
+                specs.append(part)
+
+    matched: list[ApiSite] = []
+    matched_specs: set[str] = set()
+    for site in sites:
+        for spec in specs:
+            sl = spec.lower()
+            if sl == site.key.lower() or sl == site.name.lower() or sl in site.name.lower():
+                matched.append(site)
+                matched_specs.add(spec)
+                break
+
+    return matched, [s for s in specs if s not in matched_specs]
+
+
 async def run(config: Config, args: argparse.Namespace) -> None:
     if not args.keyword:
         print("请提供搜索关键字，例如：mov-dl 火影忍者", file=sys.stderr)
@@ -83,10 +118,18 @@ async def run(config: Config, args: argparse.Namespace) -> None:
     if args.threads < 1:
         args.threads = 1
 
+    sites, unmatched = select_sites(config.api_sites, args.site)
+    if unmatched:
+        print(f"警告: 未匹配到站点: {', '.join(unmatched)}", file=sys.stderr)
+    if not sites:
+        available = ", ".join(f"{s.key}({s.name})" for s in config.api_sites)
+        print(f"错误: 没有匹配的站点。可用站点: {available}", file=sys.stderr)
+        sys.exit(2)
+
     client = make_client(timeout=args.timeout)
     try:
-        print(f"正在并行搜索 {len(config.api_sites)} 个站点：{args.keyword}", file=sys.stderr)
-        results = await search_all(config.api_sites, args.keyword, args.limit, client)
+        print(f"正在并行搜索 {len(sites)} 个站点：{args.keyword}", file=sys.stderr)
+        results = await search_all(sites, args.keyword, args.limit, client)
         if args.json:
             print(json.dumps([video_to_dict(v) for v in results], ensure_ascii=False, indent=2))
             return
@@ -96,7 +139,7 @@ async def run(config: Config, args: argparse.Namespace) -> None:
         print_results(results)
         await interactive(config, args, results, client)
     finally:
-        await client.aclose()
+        await client.close()
 
 
 async def search_all(

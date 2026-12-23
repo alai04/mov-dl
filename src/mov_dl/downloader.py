@@ -7,6 +7,9 @@
 
 所有中间产物写入由调用方传入的持久化 ``work_dir``，分片/分段采用「写 .part 再原子重命名」
 的方式落盘；再次调用时会跳过已完整下载的部分，从而实现断点续传。
+
+HTTP 请求基于 ``curl_cffi``（内置 libcurl），避免部分源站在 TLS 指纹层面屏蔽
+Python 原生 ssl（httpx/requests）而返回 404 的问题。
 """
 from __future__ import annotations
 
@@ -20,7 +23,7 @@ from pathlib import Path
 from typing import Callable
 
 import aiofiles
-import httpx
+from curl_cffi import requests as creq
 
 from mov_dl.m3u8 import (
     MediaPlaylist,
@@ -105,19 +108,29 @@ def _headers(referer: str | None) -> dict[str, str]:
 
 
 async def _get_text(
-    client: httpx.AsyncClient, url: str, referer: str | None, timeout: float = 30.0
+    client: creq.AsyncSession, url: str, referer: str | None, timeout: float = 30.0
 ) -> str:
-    resp = await client.get(url, headers=_headers(referer), timeout=timeout)
-    resp.raise_for_status()
-    return resp.text
+    try:
+        resp = await client.get(url, headers=_headers(referer), timeout=timeout)
+        resp.raise_for_status()
+        return resp.text
+    except DownloadError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise DownloadError(f"请求失败 {url}: {e}") from e
 
 
 async def _get_bytes(
-    client: httpx.AsyncClient, url: str, referer: str | None, timeout: float = 30.0
+    client: creq.AsyncSession, url: str, referer: str | None, timeout: float = 30.0
 ) -> bytes:
-    resp = await client.get(url, headers=_headers(referer), timeout=timeout)
-    resp.raise_for_status()
-    return resp.content
+    try:
+        resp = await client.get(url, headers=_headers(referer), timeout=timeout)
+        resp.raise_for_status()
+        return resp.content
+    except DownloadError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise DownloadError(f"请求失败 {url}: {e}") from e
 
 
 def kind_from_url(url: str) -> str | None:
@@ -130,18 +143,27 @@ def kind_from_url(url: str) -> str | None:
 
 
 async def sniff_kind(
-    client: httpx.AsyncClient, url: str, referer: str | None = None
+    client: creq.AsyncSession, url: str, referer: str | None = None
 ) -> str:
     """读取首个数据块判断链接类型：m3u8 / html / direct。"""
-    async with client.stream(
-        "GET", url, headers=_headers(referer), timeout=30.0
-    ) as resp:
-        if resp.status_code >= 400:
-            resp.raise_for_status()
-        first = b""
-        async for chunk in resp.aiter_bytes():
-            first = chunk
-            break
+    try:
+        resp = await client.get(
+            url, headers=_headers(referer), timeout=30.0, stream=True
+        )
+        try:
+            if resp.status_code >= 400:
+                resp.raise_for_status()
+            first = b""
+            async for chunk in resp.aiter_content():
+                first = chunk
+                break
+        finally:
+            await resp.aclose()
+    except DownloadError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise DownloadError(f"请求失败 {url}: {e}") from e
+
     stripped = first.lstrip()
     if stripped.startswith(b"#EXTM3U"):
         return "m3u8"
@@ -152,7 +174,7 @@ async def sniff_kind(
 
 
 async def _detect_kind(
-    client: httpx.AsyncClient, url: str, referer: str | None = None
+    client: creq.AsyncSession, url: str, referer: str | None = None
 ) -> str:
     kind = kind_from_url(url)
     if kind is None:
@@ -163,7 +185,7 @@ async def _detect_kind(
 
 
 async def prepare_m3u8(
-    client: httpx.AsyncClient, url: str, referer: str | None = None
+    client: creq.AsyncSession, url: str, referer: str | None = None
 ) -> M3U8Task:
     """下载并解析 m3u8，返回解析好的媒体播放列表及声明的分辨率。"""
     text = await _get_text(client, url, referer)
@@ -186,7 +208,7 @@ async def prepare_m3u8(
 
 
 async def inspect(
-    client: httpx.AsyncClient, url: str, referer: str | None = None
+    client: creq.AsyncSession, url: str, referer: str | None = None
 ) -> tuple[str, str]:
     """探测下载链接类型并返回 ``(kind, resolution)``，kind ∈ {"m3u8", "direct"}。"""
     kind = await _detect_kind(client, url, referer)
@@ -217,7 +239,7 @@ def _segment_iv(key_iv: bytes | None, media_sequence: int, index: int) -> bytes:
 
 
 async def download(
-    client: httpx.AsyncClient,
+    client: creq.AsyncSession,
     url: str,
     work_dir: Path,
     threads: int,
@@ -243,7 +265,7 @@ async def download(
 
 
 async def _download_media(
-    client: httpx.AsyncClient,
+    client: creq.AsyncSession,
     task: M3U8Task,
     work_dir: Path,
     threads: int,
@@ -381,7 +403,7 @@ async def _run_ffmpeg(cmd: list[str]) -> int:
 
 
 async def _download_direct(
-    client: httpx.AsyncClient,
+    client: creq.AsyncSession,
     url: str,
     work_dir: Path,
     threads: int,
@@ -403,22 +425,25 @@ async def _download_direct(
 
 
 async def _probe_length(
-    client: httpx.AsyncClient, url: str, referer: str | None
+    client: creq.AsyncSession, url: str, referer: str | None
 ) -> int:
     headers = {**_headers(referer), "Range": "bytes=0-0"}
-    async with client.stream("GET", url, headers=headers, timeout=30.0) as resp:
-        if resp.status_code == 206:
-            cr = resp.headers.get("content-range", "")
-            if "/" in cr:
-                try:
-                    return int(cr.rsplit("/", 1)[1])
-                except ValueError:
-                    return 0
+    try:
+        resp = await client.get(url, headers=headers, timeout=30.0)
+    except Exception:  # noqa: BLE001
+        return 0
+    if resp.status_code == 206:
+        cr = resp.headers.get("content-range", "")
+        if "/" in cr:
+            try:
+                return int(cr.rsplit("/", 1)[1])
+            except ValueError:
+                return 0
     return 0
 
 
 async def _download_stream(
-    client: httpx.AsyncClient,
+    client: creq.AsyncSession,
     url: str,
     out_file: Path,
     referer: str | None,
@@ -429,7 +454,12 @@ async def _download_stream(
     if offset:
         headers["Range"] = f"bytes={offset}-"
 
-    async with client.stream("GET", url, headers=headers, timeout=60.0) as resp:
+    try:
+        resp = await client.get(url, headers=headers, timeout=60.0, stream=True)
+    except Exception as e:  # noqa: BLE001
+        raise DownloadError(f"请求失败 {url}: {e}") from e
+
+    try:
         if resp.status_code >= 400:
             resp.raise_for_status()
 
@@ -455,15 +485,21 @@ async def _download_stream(
             progress(Progress(done_bytes=done, total_bytes=total))
         mode = "wb" if restart or offset == 0 else "ab"
         async with aiofiles.open(out_file, mode) as f:
-            async for chunk in resp.aiter_bytes(CHUNK_SIZE):
+            async for chunk in resp.aiter_content(CHUNK_SIZE):
                 await f.write(chunk)
                 done += len(chunk)
                 if progress:
                     progress(Progress(done_bytes=done, total_bytes=total))
+    except DownloadError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise DownloadError(f"下载失败 {url}: {e}") from e
+    finally:
+        await resp.aclose()
 
 
 async def _download_ranged(
-    client: httpx.AsyncClient,
+    client: creq.AsyncSession,
     url: str,
     work_dir: Path,
     total: int,
@@ -502,16 +538,17 @@ async def _download_ranged(
         headers = {**_headers(referer), "Range": f"bytes={s}-{e}"}
         for attempt in range(RETRIES):
             try:
-                async with client.stream(
-                    "GET", url, headers=headers, timeout=60.0
-                ) as resp:
+                resp = await client.get(
+                    url, headers=headers, timeout=60.0, stream=True
+                )
+                try:
                     if resp.status_code == 200:
                         raise _RangeUnsupported()
                     if resp.status_code != 206:
                         resp.raise_for_status()
                     written = 0
                     async with aiofiles.open(tmp, "wb") as f:
-                        async for c in resp.aiter_bytes(CHUNK_SIZE):
+                        async for c in resp.aiter_content(CHUNK_SIZE):
                             await f.write(c)
                             written += len(c)
                             async with lock:
@@ -523,6 +560,8 @@ async def _download_ranged(
                     if written != expected:
                         raise DownloadError(f"分段 {i} 大小不符: {written} != {expected}")
                     os.replace(tmp, part)
+                finally:
+                    await resp.aclose()
                 return
             except _RangeUnsupported:
                 raise

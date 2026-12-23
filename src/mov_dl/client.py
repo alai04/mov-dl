@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import quote
 
-import httpx
+from curl_cffi import requests as creq
 
 from mov_dl.config import ApiSite
 from mov_dl.models import Video
@@ -23,12 +23,12 @@ def default_headers(referer: str | None = None) -> dict[str, str]:
     return headers
 
 
-def make_client(timeout: float = 10.0, referer: str | None = None) -> httpx.AsyncClient:
-    return httpx.AsyncClient(
+def make_client(timeout: float = 10.0, referer: str | None = None) -> creq.AsyncSession:
+    return creq.AsyncSession(
         headers=default_headers(referer),
         timeout=timeout,
-        follow_redirects=True,
         verify=False,
+        allow_redirects=True,
     )
 
 
@@ -52,10 +52,10 @@ def _video_from_item(item: dict[str, Any], site: ApiSite) -> Video:
     )
 
 
-async def _fetch_json(client: httpx.AsyncClient, url: str) -> dict[str, Any] | None:
+async def _fetch_json(client: creq.AsyncSession, url: str) -> dict[str, Any] | None:
     try:
         resp = await client.get(url)
-    except httpx.HTTPError:
+    except Exception:  # noqa: BLE001
         return None
     if resp.status_code >= 400:
         return None
@@ -67,7 +67,7 @@ async def _fetch_json(client: httpx.AsyncClient, url: str) -> dict[str, Any] | N
 
 
 async def search_site(
-    site: ApiSite, keyword: str, client: httpx.AsyncClient
+    site: ApiSite, keyword: str, client: creq.AsyncSession
 ) -> list[Video]:
     """搜索单个站点，优先 ``ac=videolist``（结果带播放地址），失败回退 ``ac=list``。"""
     wd = quote(keyword)
@@ -88,7 +88,7 @@ async def search_site(
 
 
 async def get_detail(
-    site: ApiSite, vod_id: str, client: httpx.AsyncClient
+    site: ApiSite, vod_id: str, client: creq.AsyncSession
 ) -> Video | None:
     """获取指定 vod_id 的详情（含完整播放地址）。"""
     vid = quote(vod_id)

@@ -22,7 +22,8 @@
 
 ## 3. 总体架构
 
-采用分层、无状态模块化设计，所有网络 I/O 基于 `asyncio` + `httpx`：
+采用分层、无状态模块化设计，所有网络 I/O 基于 `asyncio` + `curl_cffi`（内置 libcurl，
+避免部分源站在 TLS 指纹层面屏蔽 Python 原生 ssl 而返回 404）：
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -252,7 +253,7 @@ GET {api}?ac=videolist&ids={vod_id}    # 回退
 ## 9. 命令行接口
 
 ```
-usage: mov-dl [-h] [-c CONFIG] [-t THREADS] [-l LIMIT]
+usage: mov-dl [-h] [-c CONFIG] [-t THREADS] [-s SITE] [-l LIMIT]
               [--timeout TIMEOUT] [--json] [--overwrite] [--no-progress]
               [keyword]
 
@@ -262,6 +263,7 @@ positional:
 options:
   -c, --config         配置文件路径（默认自动查找 config.json）
   -t, --threads        并行下载线程数（默认 4）
+  -s, --site           只搜索/下载指定站点（站点 key 或名称，可多次指定或逗号分隔）
   -l, --limit          每个站点最多显示的结果数（默认 20）
   --timeout            单个站点搜索超时秒数（默认 10）
   --json               以 JSON 输出搜索结果后退出（不进入交互）
@@ -289,13 +291,17 @@ mov-dl 火影忍者
 
 | 依赖 | 用途 |
 |------|------|
-| `httpx` | 异步 HTTP 客户端（搜索 + 下载） |
+| `curl-cffi` | 异步 HTTP 客户端（搜索 + 下载），内置 libcurl，规避 TLS 指纹拦截 |
 | `aiofiles` | 异步文件写入（分片/分段落盘） |
 | `pycryptodome` | m3u8 AES-128-CBC 解密 |
 | `ffmpeg`（外部，软依赖） | TS → MP4 转封装、复杂 HLS 流下载 |
 | `ffprobe`（外部，软依赖） | 下载后分辨率探测 |
 
 ffmpeg/ffprobe 缺失时自动降级：TS 分片合并后保留 `.ts`，分辨率退回声明值/备注。
+
+> 说明：部分采集源 CDN（如 bfzy 的 `*.bfllvip.com`）会对 Python 原生 ssl（httpx/requests）
+> 的 TLS 指纹返回 404，而对 curl/浏览器返回 200。因此统一改用 `curl_cffi`（libcurl），
+> 与 curl 行为一致，避免此类假 404。
 
 ## 11. 验证情况
 

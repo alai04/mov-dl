@@ -17,6 +17,10 @@ uv run mov-dl 火影忍者
 # 指定并行下载线程数（保存目录在 config.json 的 download_dir 中配置）
 uv run mov-dl 火影忍者 -t 8
 
+# 只搜索/下载指定站点（站点 key 或名称，可多个、逗号分隔）
+uv run mov-dl 火影忍者 -s bfzy -s dyttzy
+uv run mov-dl 火影忍者 -s 暴风,魔都
+
 # 仅输出搜索结果（JSON，不进入交互）
 uv run mov-dl --json 火影忍者
 ```
