@@ -30,6 +30,7 @@ class Config:
     api_sites: list[ApiSite] = field(default_factory=list)
     cache_time: int = 7200
     download_dir: Path = field(default_factory=lambda: Path("downloads"))
+    format: str = "mp4"  # 下载产物封装格式：mp4（默认，ffmpeg 转封装）或 ts（直接保存分片合并的 .ts）
 
     def site_by_key(self, key: str) -> ApiSite | None:
         for site in self.api_sites:
@@ -56,10 +57,14 @@ class Config:
                 )
             )
         download_dir = Path(str(data.get("download_dir") or "downloads")).expanduser()
+        fmt = str(data.get("format") or "mp4").lower()
+        if fmt not in ("mp4", "ts"):
+            fmt = "mp4"
         return cls(
             api_sites=sites,
             cache_time=int(data.get("cache_time") or 7200),
             download_dir=download_dir,
+            format=fmt,
         )
 
 

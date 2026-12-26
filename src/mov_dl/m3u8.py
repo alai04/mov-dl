@@ -7,7 +7,8 @@ from urllib.parse import urljoin
 
 
 def _attr(line: str, name: str) -> str:
-    m = re.search(rf'(?:^|,){name}=("?)([^",]*)\1', line)
+    # 属性前可为行首、标签冒号（首个属性）或逗号（后续属性）
+    m = re.search(rf'(?:^|[:,]){name}=("?)([^",]*)\1', line)
     return m.group(2) if m else ""
 
 
@@ -37,11 +38,16 @@ class Key:
     uri: str = ""
     iv: bytes | None = None
 
+    @property
+    def is_encrypted(self) -> bool:
+        return bool(self.method and self.method.upper() != "NONE" and self.uri)
+
 
 @dataclass
 class MediaPlaylist:
     segments: list[str] = field(default_factory=list)
-    key: Key | None = None
+    # 每个分片对应的密钥（与 segments 一一对应；None 表示未加密）
+    keys: list[Key | None] = field(default_factory=list)
     has_map: bool = False
     has_byte_range: bool = False
     media_sequence: int = 0
@@ -76,19 +82,41 @@ def parse_master(content: str, base_url: str) -> list[Stream]:
     return streams
 
 
+def parse_session_key(content: str, base_url: str) -> Key | None:
+    """解析主播放列表中的 ``#EXT-X-SESSION-KEY``（作用于其下所有媒体播放列表）。"""
+    for line in content.splitlines():
+        line = line.strip()
+        if line.startswith("#EXT-X-SESSION-KEY:"):
+            method = _attr(line, "METHOD")
+            uri = _attr(line, "URI")
+            iv = _parse_iv(_attr(line, "IV"))
+            return Key(
+                method=method,
+                uri=urljoin(base_url, uri) if uri else "",
+                iv=iv,
+            )
+    return None
+
+
 def parse_media(content: str, base_url: str) -> MediaPlaylist:
     playlist = MediaPlaylist()
-    key_method = ""
-    key_uri = ""
-    key_iv: bytes | None = None
+    current_key: Key | None = None
     for line in content.splitlines():
         line = line.strip()
         if not line:
             continue
         if line.startswith("#EXT-X-KEY:"):
-            key_method = _attr(line, "METHOD")
-            key_uri = _attr(line, "URI")
-            key_iv = _parse_iv(_attr(line, "IV"))
+            method = _attr(line, "METHOD")
+            if method and method.upper() != "NONE":
+                uri = _attr(line, "URI")
+                iv = _parse_iv(_attr(line, "IV"))
+                current_key = Key(
+                    method=method,
+                    uri=urljoin(base_url, uri) if uri else "",
+                    iv=iv,
+                )
+            else:
+                current_key = None
         elif line.startswith("#EXT-X-MAP"):
             playlist.has_map = True
         elif line.startswith("#EXT-X-BYTERANGE"):
@@ -105,12 +133,7 @@ def parse_media(content: str, base_url: str) -> MediaPlaylist:
                 pass
         elif not line.startswith("#"):
             playlist.segments.append(urljoin(base_url, line))
-    if key_method:
-        playlist.key = Key(
-            method=key_method,
-            uri=urljoin(base_url, key_uri) if key_uri else "",
-            iv=key_iv,
-        )
+            playlist.keys.append(current_key)
     return playlist
 
 
@@ -161,3 +184,42 @@ def segment_kind(url: str) -> str:
     if path.endswith((".m4s", ".mp4", ".m4v", ".mov", ".flv", ".mkv", ".avi", ".webm")):
         return "fmp4"
     return "unknown"
+
+
+# 广告分片关键字（参照 MoonTVPlus 默认去广告规则）
+AD_KEYWORDS = (
+    "sponsor",
+    "/ad/",
+    "/ads/",
+    "advert",
+    "advertisement",
+    "/adjump",
+    "redtraffic",
+)
+
+
+def filter_ads(content: str) -> str:
+    """过滤 m3u8 中的广告片断（参照 MoonTVPlus 默认规则）。
+
+    - 删除 ``#EXT-X-DISCONTINUITY`` 标记行；
+    - 删除 ``#EXTINF`` 行及其紧随的分片地址行（当分片地址命中广告关键字时）。
+    """
+    if not content:
+        return content
+    lines = content.splitlines()
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if "#EXT-X-DISCONTINUITY" in line:
+            i += 1
+            continue
+        if "#EXTINF:" in line and i + 1 < n:
+            nxt = lines[i + 1].lower()
+            if any(kw in nxt for kw in AD_KEYWORDS):
+                i += 2
+                continue
+        out.append(line)
+        i += 1
+    return "\n".join(out)

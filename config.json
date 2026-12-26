@@ -1,6 +1,7 @@
 {
   "cache_time": 7200,
   "download_dir": "/Users/alai04/Downloads",
+  "format": "mp4",
   "api_site": {
     "dyttzy": {
       "api": "http://caiji.dyttzyapi.com/api.php/provide/vod",

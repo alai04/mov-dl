@@ -63,6 +63,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-progress", action="store_true",
         help="关闭下载进度显示",
     )
+    p.add_argument(
+        "--ad-remove", action=argparse.BooleanOptionalAction, default=True,
+        help="下载时去除广告片断（默认开启；用 --no-ad-remove 关闭）",
+    )
     return p
 
 
@@ -314,6 +318,8 @@ async def download_episode(
             kind="auto",
             referer=referer,
             progress=progress,
+            fmt=config.format,
+            remove_ads=args.ad_remove,
         )
     except DownloadError as e:
         print(f"\n  ✗ 下载失败: {e}（可重试以续传）")

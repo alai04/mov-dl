@@ -77,7 +77,8 @@ mov-dl/
 
 - `ApiSite`：单个视频源（`key`/`name`/`api`/`detail`）。
 - `Config`：聚合所有源，含 `download_dir`（下载目录，来自 config.json 顶层字段，支持
-  相对/绝对路径与 `~` 展开，缺省 `downloads`），提供 `site_by_key()`。
+  相对/绝对路径与 `~` 展开，缺省 `downloads`）与 `format`（封装格式 mp4/ts，缺省 mp4），
+  提供 `site_by_key()`。
 - `load_config()`：按优先级查找 `config.json`：
   1. `-c/--config` 指定的路径；
   2. 当前目录 `./config.json`；
@@ -185,14 +186,21 @@ GET {api}?ac=videolist&ids={vod_id}    # 回退
   └─ 解析媒体播放列表
        ├─ 含 EXT-X-MAP / BYTERANGE 或 fMP4 分片 → 交给 ffmpeg 下载（复杂流）
        └─ TS 分片：
-            1. 若 AES-128 加密 → 先下载密钥
+            1. 若 AES-128 加密 → 先下载密钥（支持 #EXT-X-KEY 逐分片密钥，
+               及主播放列表的 #EXT-X-SESSION-KEY 会话密钥）
             2. asyncio.Semaphore(threads) 并发下载分片（每个分片 3 次重试）
             3. 逐分片 AES-128-CBC 解密（IV=显式 IV 或 media_sequence+index）
             4. 分片按序合并为临时 .ts
-            5. ffmpeg -c copy 转封装为 mp4（无 ffmpeg 时保留 .ts）
+            5. format=mp4 时用 ffmpeg -c copy 转封装为 mp4（失败/无 ffmpeg 回退 .ts）；
+               format=ts 时直接保存 .ts
 ```
 
 **AES-128-CBC 解密**使用 `pycryptodome`，按 HLS 规范移除 PKCS7 填充；密钥长度必须为 16 字节。
+
+**去广告**（参照 MoonTVPlus 默认规则，`--no-ad-remove` 可关闭）：在解析媒体播放列表前对其文本
+进行过滤——删除 `#EXT-X-DISCONTINUITY` 标记行，以及分片地址命中广告关键字（`sponsor`、`/ad/`、
+`/ads/`、`advert`、`advertisement`、`/adjump`、`redtraffic`）的 `#EXTINF` + 分片地址行对。
+过滤后的播放列表不再包含广告分片，下载时自然跳过。
 
 ### 7.3 直链下载
 
@@ -238,7 +246,7 @@ GET {api}?ac=videolist&ids={vod_id}    # 回退
 最终文件名格式：
 
 ```
-{视频名称}_{分辨率}_{站点名称}.mp4
+{视频名称}_{分辨率}_{站点名称}.mp4   # 或 .ts（见 format 配置）
 ```
 
 - 多集视频追加 `_E{序号}`（如 `_E01`）以避免重名；
@@ -248,14 +256,16 @@ GET {api}?ac=videolist&ids={vod_id}    # 回退
   3. `vod_remarks`（如 `HD/1080P/720P`）中提取；
   4. `未知`；
 - 名称中的非法文件名字符（`\/:*?"<>|` 及空白）会被替换为 `_`；
-- 已存在同名文件时默认跳过，`--overwrite` 可覆盖。
+- 已存在同名文件时默认跳过，`--overwrite` 可覆盖；
+- 封装格式由 config.json 的 `format` 决定：`mp4`（默认，ffmpeg 转封装，失败时回退 .ts）
+  或 `ts`（跳过 ffmpeg，直接保存合并后的 .ts）。
 
 ## 9. 命令行接口
 
 ```
 usage: mov-dl [-h] [-c CONFIG] [-t THREADS] [-s SITE] [-l LIMIT]
               [--timeout TIMEOUT] [--json] [--overwrite] [--no-progress]
-              [keyword]
+              [--ad-remove | --no-ad-remove] [keyword]
 
 positional:
   keyword              搜索关键字
@@ -269,6 +279,8 @@ options:
   --json               以 JSON 输出搜索结果后退出（不进入交互）
   --overwrite          已存在同名文件时覆盖下载
   --no-progress        关闭下载进度显示
+  --ad-remove / --no-ad-remove
+                       下载时去除广告片断（默认开启）
 ```
 
 下载保存目录不在命令行指定，而由 `config.json` 顶层字段 `download_dir` 配置

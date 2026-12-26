@@ -26,11 +26,14 @@ import aiofiles
 from curl_cffi import requests as creq
 
 from mov_dl.m3u8 import (
+    Key,
     MediaPlaylist,
     best_stream,
+    filter_ads,
     is_master,
     parse_master,
     parse_media,
+    parse_session_key,
     resolution_label,
     segment_kind,
 )
@@ -185,13 +188,20 @@ async def _detect_kind(
 
 
 async def prepare_m3u8(
-    client: creq.AsyncSession, url: str, referer: str | None = None
+    client: creq.AsyncSession,
+    url: str,
+    referer: str | None = None,
+    remove_ads: bool = True,
 ) -> M3U8Task:
     """下载并解析 m3u8，返回解析好的媒体播放列表及声明的分辨率。"""
     text = await _get_text(client, url, referer)
     resolution = ""
+    session_key: Key | None = None
     depth = 0
     while is_master(text) and depth < 5:
+        sk = parse_session_key(text, url)
+        if sk is not None:
+            session_key = sk
         streams = parse_master(text, url)
         chosen = best_stream(streams)
         if chosen is None:
@@ -201,7 +211,12 @@ async def prepare_m3u8(
         url = chosen.url
         text = await _get_text(client, url, referer)
         depth += 1
+    if remove_ads:
+        text = filter_ads(text)
     media = parse_media(text, url)
+    # 媒体播放列表未声明密钥时，继承主播放列表的会话密钥（#EXT-X-SESSION-KEY）
+    if session_key is not None and not any(k is not None for k in media.keys):
+        media.keys = [session_key] * len(media.segments)
     if not media.segments:
         raise DownloadError("m3u8 播放列表中没有可用分片")
     return M3U8Task(url=url, media=media, resolution=resolution)
@@ -214,7 +229,7 @@ async def inspect(
     kind = await _detect_kind(client, url, referer)
     resolution = ""
     if kind == "m3u8":
-        task = await prepare_m3u8(client, url, referer)
+        task = await prepare_m3u8(client, url, referer, remove_ads=False)
         resolution = task.resolution
     return kind, resolution
 
@@ -247,18 +262,21 @@ async def download(
     referer: str | None = None,
     progress: ProgressFn | None = None,
     kind: str = "auto",
+    fmt: str = "mp4",
+    remove_ads: bool = True,
 ) -> str:
     """下载视频到 ``work_dir``，完成后返回声明的分辨率标签（可能为空）。
 
-    最终文件位于 ``work_dir/output``（mp4 或直链原样）；无 ffmpeg 的 m3u8 降级产物为
-    ``work_dir/output.ts``。``work_dir`` 中的分片/分段可复用，实现断点续传。
+    最终文件位于 ``work_dir/output``（mp4 或直链原样）；m3u8 在 ``fmt="ts"`` 或
+    ffmpeg 不可用/转封装失败时保留 ``work_dir/output.ts``。``work_dir`` 中的
+    分片/分段可复用，实现断点续传。
     """
     if kind == "auto":
         kind = await _detect_kind(client, url, referer)
     work_dir.mkdir(parents=True, exist_ok=True)
     if kind == "m3u8":
-        task = await prepare_m3u8(client, url, referer)
-        await _download_media(client, task, work_dir, threads, referer, progress)
+        task = await prepare_m3u8(client, url, referer, remove_ads=remove_ads)
+        await _download_media(client, task, work_dir, threads, referer, progress, fmt)
         return task.resolution
     await _download_direct(client, url, work_dir, threads, referer, progress)
     return ""
@@ -271,29 +289,41 @@ async def _download_media(
     threads: int,
     referer: str | None,
     progress: ProgressFn | None,
+    fmt: str = "mp4",
 ) -> None:
     media = task.media
     first_seg = media.segments[0] if media.segments else ""
 
-    # 复杂流（fMP4 / EXT-X-MAP / BYTERANGE）直接交给 ffmpeg
+    # 复杂流（fMP4 / EXT-X-MAP / BYTERANGE）只能交给 ffmpeg（无 .ts 可保存）
     if media.has_map or media.has_byte_range or segment_kind(first_seg) != "ts":
         await _ffmpeg_download(task.url, work_dir / "output", referer)
         if progress:
             progress(Progress(done_count=1, total_count=1))
         return
 
-    key_data: bytes | None = None
-    if media.key and media.key.method.upper() != "NONE" and media.key.uri:
-        key_data = await _get_bytes(client, media.key.uri, referer)
-        if len(key_data) != 16:
-            raise DownloadError("AES 密钥长度异常")
+    # 预先拉取所有去重后的 AES 密钥
+    key_map: dict[str, bytes] = {}
+    for key in media.keys:
+        if key is not None and key.is_encrypted and key.uri not in key_map:
+            data = await _get_bytes(client, key.uri, referer)
+            if len(data) != 16:
+                raise DownloadError(f"AES 密钥长度异常: {key.uri}")
+            key_map[key.uri] = data
 
     segs_dir = work_dir / "segs"
     segs_dir.mkdir(parents=True, exist_ok=True)
     total = len(media.segments)
 
-    # 统计已完成的分片（断点续传）
     seg_paths = [segs_dir / f"seg_{index:05d}.ts" for index in range(total)]
+
+    # 自动修复：旧版本可能把「未解密的密文」当作已下载分片保存下来，
+    # 这些文件开头不是 TS 同步字节，需要删除后重下（并解密）。
+    for index, key in enumerate(media.keys):
+        p = seg_paths[index]
+        if p.is_file() and key is not None and key.is_encrypted and not _looks_like_ts(p):
+            p.unlink(missing_ok=True)
+
+    # 统计已完成的分片（断点续传）
     done_bytes = sum(p.stat().st_size for p in seg_paths if p.is_file())
     done_count = sum(1 for p in seg_paths if p.is_file())
 
@@ -306,6 +336,7 @@ async def _download_media(
         if final.is_file():
             return
         tmp = segs_dir / f"seg_{index:05d}.ts.part"
+        key = media.keys[index] if index < len(media.keys) else None
         last_err: Exception | None = None
         for attempt in range(RETRIES):
             try:
@@ -315,13 +346,11 @@ async def _download_media(
                     )
                     resp.raise_for_status()
                     data = resp.content
-                if key_data is not None:
-                    iv = _segment_iv(
-                        media.key.iv if media.key else None,
-                        media.media_sequence,
-                        index,
-                    )
-                    data = _aes128_cbc_decrypt(data, key_data, iv)
+                if key is not None and key.is_encrypted:
+                    key_data = key_map.get(key.uri)
+                    if key_data is not None:
+                        iv = _segment_iv(key.iv, media.media_sequence, index)
+                        data = _aes128_cbc_decrypt(data, key_data, iv)
                 async with aiofiles.open(tmp, "wb") as f:
                     await f.write(data)
                 os.replace(tmp, final)
@@ -355,15 +384,25 @@ async def _download_media(
             with p.open("rb") as f:
                 shutil.copyfileobj(f, out)
 
+    if not _looks_like_ts(ts_path):
+        print("    [警告] 合并后的 TS 不是有效的 MPEG-TS，可能源为加密或非常规编码，产物可能无法播放")
+
+    if fmt == "ts":
+        # 用户指定直接保存 .ts，跳过 ffmpeg
+        shutil.rmtree(segs_dir, ignore_errors=True)
+        return
+
     ok = await _remux_ts_to_mp4(ts_path, work_dir / "output")
     if ok:
         ts_path.unlink(missing_ok=True)
-    # 无 ffmpeg 时保留 output.ts；无论成败都清理分片
+    else:
+        # ffmpeg 不可用或转封装失败：保留 .ts
+        print("    [提示] ffmpeg 转封装失败或不可用，已保留 .ts 文件")
     shutil.rmtree(segs_dir, ignore_errors=True)
 
 
 async def _remux_ts_to_mp4(ts_path: Path, out_path: Path) -> bool:
-    """用 ffmpeg 将 TS 转封装为 mp4，成功返回 True；无 ffmpeg 返回 False。"""
+    """用 ffmpeg 将 TS 转封装为 mp4；成功返回 True，不可用或失败返回 False。"""
     if shutil.which("ffmpeg") is None:
         return False
     base = ["ffmpeg", "-y", "-nostdin", "-loglevel", "error", "-i", str(ts_path)]
@@ -374,7 +413,16 @@ async def _remux_ts_to_mp4(ts_path: Path, out_path: Path) -> bool:
     cmd2 = base + ["-c", "copy", "-f", "mp4", str(out_path)]
     if await _run_ffmpeg(cmd2) == 0:
         return True
-    raise DownloadError("ffmpeg 转封装为 mp4 失败")
+    return False
+
+
+def _looks_like_ts(path: Path) -> bool:
+    """粗判文件是否为有效的 MPEG-TS（首个字节为同步字节 0x47）。"""
+    try:
+        with path.open("rb") as f:
+            return f.read(1) == b"\x47"
+    except OSError:
+        return False
 
 
 async def _ffmpeg_download(url: str, out_path: Path, referer: str | None) -> None:

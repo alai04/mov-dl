@@ -28,15 +28,19 @@ uv run mov-dl --json 火影忍者
 完整参数见 `uv run mov-dl --help`。
 
 下载保存目录由 `config.json` 中的 `download_dir` 字段配置（支持相对路径、绝对路径与 `~`），
-缺省为 `downloads`。
+缺省为 `downloads`；封装格式由 `format` 字段配置（`mp4` 默认 / `ts`）。
 
 ```json
 {
   "cache_time": 7200,
   "download_dir": "downloads",
+  "format": "mp4",
   "api_site": { ... }
 }
 ```
+
+- `format: "mp4"`（默认）：m3u8 下载后调用 ffmpeg 转封装为 mp4；失败或无 ffmpeg 时自动保留 `.ts`。
+- `format: "ts"`：跳过 ffmpeg，直接保存合并后的 `.ts` 文件。
 
 ## 目录结构
 
@@ -52,12 +56,22 @@ mov-dl/
     └── downloader.py    # m3u8/直链下载器
 ```
 
-> 需要 ffmpeg/ffprobe 才能将 m3u8 转封装为 mp4 并探测实际分辨率；缺失时自动降级为 .ts。
+> 需要 ffmpeg/ffprobe 才能将 m3u8 转封装为 mp4 并探测实际分辨率；缺失或失败时自动降级为 `.ts`（也可用 `format: "ts"` 直接保存 .ts）。
 
 ## 特性
 
 - **并发下载**：`-t/--threads` 指定并行线程数（m3u8 分片 / 直链分段）。
 - **百分比进度**：直链显示字节百分比，m3u8 显示分片百分比，并显示实时速度。
 - **断点续传**：下载中断后再次选择同一链接会从上次进度继续；已下载完成的自动跳过。
+- **去广告**：下载时自动过滤 m3u8 中的广告片断（参照 MoonTVPlus 默认规则，默认开启，
+  用 `--no-ad-remove` 关闭）。
+
+```bash
+# 下载时去除广告（默认开启）
+uv run mov-dl 火影忍者
+
+# 关闭去广告
+uv run mov-dl 火影忍者 --no-ad-remove
+```
 
 详细设计见 [docs/design.md](docs/design.md)。
